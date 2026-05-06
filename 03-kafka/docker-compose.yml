@@ -1,0 +1,158 @@
+# ═══════════════════════════════════════════════════════════════════════════
+#  Kafka Stack – Docker Compose
+#
+#  Services:
+#    kafka       – Single-node Kafka broker in KRaft mode (no Zookeeper)
+#    kafka-init  – One-shot container that creates default topics at startup
+#    kafka-ui    – Browser-based Kafka management UI (provectuslabs/kafka-ui)
+#
+#  Usage:
+#    docker compose up -d            # start everything
+#    docker compose down             # stop (data persisted in volumes)
+#    docker compose down -v          # stop AND wipe all volumes
+#    ./manage.sh topics              # list topics
+#    ./manage.sh produce <topic>     # interactive CLI producer
+#    ./manage.sh consume <topic>     # consume from beginning
+# ═══════════════════════════════════════════════════════════════════════════
+
+services:
+
+  # ── Kafka Broker (KRaft – no Zookeeper) ─────────────────────────────────
+  kafka:
+    image: ${KAFKA_IMAGE}:${KAFKA_VERSION}
+    container_name: kafka
+    restart: unless-stopped
+
+    # Load all broker tuning knobs from kafka.env
+    env_file:
+      - kafka.env
+
+    # Runtime overrides – these reference .env variables so they can stay
+    # dynamic (e.g. KAFKA_HOST changes between dev and CI environments)
+    environment:
+      # Advertised listeners tell clients how to reach this broker.
+      # PLAINTEXT → host machine (e.g. your Python producer)
+      # INTERNAL  → other containers on the kafka-net network
+      KAFKA_ADVERTISED_LISTENERS: >-
+        PLAINTEXT://${KAFKA_HOST}:${KAFKA_HOST_PORT},INTERNAL://kafka:${KAFKA_INTERNAL_PORT}
+
+      # KRaft requires the cluster ID to format storage on first boot
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID}
+
+    ports:
+      - "${KAFKA_HOST_PORT}:9092"     # External / host access
+
+    volumes:
+      # Partition data & segment files
+      - ${KAFKA_DATA_VOLUME}:/var/lib/kafka/data
+      # Broker logs (server.log, controller.log, state-change.log)
+      - ${KAFKA_LOGS_VOLUME}:/var/log/kafka
+
+    networks:
+      - kafka-net
+
+    healthcheck:
+      test:
+        - CMD
+        - kafka-broker-api-versions
+        - --bootstrap-server
+        - localhost:9092
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+
+  # ── Topic Initializer (runs once, then exits) ─────────────────────────────
+  kafka-init:
+    image: ${KAFKA_IMAGE}:${KAFKA_VERSION}
+    container_name: kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+    # Parse KAFKA_INIT_TOPICS="name:partitions:replication,..."
+    # and create each topic if it does not already exist.
+    entrypoint: >
+      bash -c "
+        echo '⏳ Waiting for Kafka to be ready...' &&
+        kafka-topics --bootstrap-server kafka:29092 --list > /dev/null 2>&1 &&
+        echo '✅ Kafka is ready. Creating topics...' &&
+        IFS=',' read -ra TOPICS <<< \"$${KAFKA_INIT_TOPICS}\" &&
+        for TOPIC_DEF in \"\$${TOPICS[@]}\"; do
+          IFS=':' read -r NAME PARTS REPL <<< \"\$$TOPIC_DEF\" &&
+          echo \"  → Creating topic: \$$NAME (partitions=\$$PARTS replication=\$$REPL)\" &&
+          kafka-topics --bootstrap-server kafka:29092 \
+            --create --if-not-exists \
+            --topic \$$NAME \
+            --partitions \$$PARTS \
+            --replication-factor \$$REPL
+        done &&
+        echo '🎉 All topics created.' &&
+        kafka-topics --bootstrap-server kafka:29092 --list
+      "
+    environment:
+      KAFKA_INIT_TOPICS: ${KAFKA_INIT_TOPICS}
+
+    networks:
+      - kafka-net
+
+    restart: "no"   # One-shot – don't restart after it exits cleanly
+
+
+  # ── Kafka UI ──────────────────────────────────────────────────────────────
+  kafka-ui:
+    image: ${KAFKA_UI_IMAGE}:${KAFKA_UI_VERSION}
+    container_name: kafka-ui
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+    ports:
+      - "${KAFKA_UI_PORT}:8080"
+
+    environment:
+      # Connect the UI to our broker via the internal Docker network
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:${KAFKA_INTERNAL_PORT}
+
+      # UI display settings
+      KAFKA_CLUSTERS_0_READONLY: "false"
+      DYNAMIC_CONFIG_ENABLED: "true"
+
+      # Optional: set a log level for the UI itself
+      LOGGING_LEVEL_ROOT: WARN
+
+    networks:
+      - kafka-net
+
+
+# ── Named Volumes ────────────────────────────────────────────────────────────
+# Docker manages these on the host; they survive container restarts and
+# `docker compose down`. Only `docker compose down -v` removes them.
+volumes:
+  kafka-data:
+    name: ${KAFKA_DATA_VOLUME}
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      # Absolute path on the host where data will be stored.
+      # Change this to any directory you prefer, e.g. /data/kafka
+      device: ${PWD}/volumes/kafka-data
+
+  kafka-logs:
+    name: ${KAFKA_LOGS_VOLUME}
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/volumes/kafka-logs
+
+
+# ── Network ──────────────────────────────────────────────────────────────────
+networks:
+  kafka-net:
+    name: kafka-net
+    driver: bridge
